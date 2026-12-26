@@ -12,6 +12,15 @@ const app = express();
 app.use(cors());
 app.use(express.json());
 
+// Lightweight keep-alive endpoint (intentionally skips DB/Redis to avoid waking Neon)
+app.get("/api/ping", (_req: Request, res: Response) => {
+  res.status(200).json({
+    ok: true,
+    service: "seatlock-api",
+    timestamp: new Date().toISOString(),
+  });
+});
+
 app.get("/api/health", async (_req: Request, res: Response) => {
   const health = {
     status: "ok",
