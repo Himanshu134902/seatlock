@@ -28,6 +28,9 @@ import type {
   SseSeatUpdate,
 } from "./types";
 
+const MAX_WAKE_ATTEMPTS = 20; // 20 x 3s = 60s max cold-start wake window
+const WAKE_RETRY_DELAY_MS = 3000;
+
 function formatClock(): string {
   return new Date().toLocaleTimeString("en-GB", { hour12: false });
 }
@@ -46,6 +49,11 @@ export default function App() {
   const [activeHold, setActiveHold] = useState<ActiveHold | null>(null);
 
   const [isLoadingSeats, setIsLoadingSeats] = useState<boolean>(true);
+  const [isWakingServer, setIsWakingServer] = useState<boolean>(false);
+  const [wakeSeconds, setWakeSeconds] = useState<number>(0);
+  const [eventsRetryNonce, setEventsRetryNonce] = useState<number>(0);
+  const [seatsRetryNonce, setSeatsRetryNonce] = useState<number>(0);
+
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [isSimulating, setIsSimulating] = useState<boolean>(false);
   const [isResetting, setIsResetting] = useState<boolean>(false);
@@ -69,6 +77,20 @@ export default function App() {
     []
   );
 
+  // Elapsed timer while waiting for Render free-tier cold start
+  useEffect(() => {
+    if (!isWakingServer) {
+      setWakeSeconds(0);
+      return;
+    }
+
+    const intervalId = window.setInterval(() => {
+      setWakeSeconds((prev) => prev + 1);
+    }, 1000);
+
+    return () => window.clearInterval(intervalId);
+  }, [isWakingServer]);
+
   const loadEventData = useCallback(async (eventId: string) => {
     setIsLoadingSeats(true);
     setLoadError(null);
@@ -77,11 +99,12 @@ export default function App() {
         fetchEventSeats(eventId),
         fetchAuditReport(eventId),
       ]);
+      setIsWakingServer(false);
       setEventDetail(seatData.event);
       setSeats(seatData.seats);
       setAudit(auditData);
     } catch (err) {
-      setLoadError((err as Error).message);
+      setLoadError((err as Error).message || "Unable to load event seats.");
     } finally {
       setIsLoadingSeats(false);
     }
@@ -96,23 +119,40 @@ export default function App() {
     }
   }, []);
 
-  // Load seeded events on initial mount
+  // Load seeded events on initial mount with cold-start auto-retry
   useEffect(() => {
     let cancelled = false;
+    let retryTimer: number | undefined;
+    let attempts = 0;
 
     async function init() {
       try {
         const list = await fetchEvents();
         if (cancelled) return;
+
+        setIsWakingServer(false);
+        setLoadError(null);
         setEvents(list);
         if (list.length > 0) {
-          setSelectedEventId(list[0].id);
+          setSelectedEventId((prev) => prev ?? list[0].id);
         } else {
           setIsLoadingSeats(false);
         }
       } catch (err) {
-        if (!cancelled) {
-          setLoadError((err as Error).message);
+        if (cancelled) return;
+        attempts += 1;
+
+        if (attempts <= MAX_WAKE_ATTEMPTS) {
+          setIsWakingServer(true);
+          setLoadError(null);
+          retryTimer = window.setTimeout(() => {
+            void init();
+          }, WAKE_RETRY_DELAY_MS);
+        } else {
+          setIsWakingServer(false);
+          setLoadError(
+            (err as Error).message || "Unable to reach the SeatLock backend."
+          );
           setIsLoadingSeats(false);
         }
       }
@@ -121,14 +161,74 @@ export default function App() {
     void init();
     return () => {
       cancelled = true;
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+      }
     };
-  }, []);
+  }, [eventsRetryNonce]);
 
-  // Fetch seats & audit whenever the selected event changes
+  // Fetch seats & audit whenever the selected event changes, with cold-start auto-retry
   useEffect(() => {
     if (!selectedEventId) return;
-    void loadEventData(selectedEventId);
-  }, [selectedEventId, loadEventData]);
+
+    const activeEventId = selectedEventId;
+    let cancelled = false;
+    let retryTimer: number | undefined;
+    let attempts = 0;
+
+    async function fetchSelectedEvent() {
+      setIsLoadingSeats(true);
+      setLoadError(null);
+      try {
+        const [seatData, auditData] = await Promise.all([
+          fetchEventSeats(activeEventId),
+          fetchAuditReport(activeEventId),
+        ]);
+        if (cancelled) return;
+
+        setIsWakingServer(false);
+        setEventDetail(seatData.event);
+        setSeats(seatData.seats);
+        setAudit(auditData);
+        setIsLoadingSeats(false);
+      } catch (err) {
+        if (cancelled) return;
+        attempts += 1;
+
+        if (attempts <= MAX_WAKE_ATTEMPTS) {
+          setIsWakingServer(true);
+          setLoadError(null);
+          retryTimer = window.setTimeout(() => {
+            void fetchSelectedEvent();
+          }, WAKE_RETRY_DELAY_MS);
+        } else {
+          setIsWakingServer(false);
+          setLoadError(
+            (err as Error).message || "Unable to load event seats."
+          );
+          setIsLoadingSeats(false);
+        }
+      }
+    }
+
+    void fetchSelectedEvent();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) {
+        window.clearTimeout(retryTimer);
+      }
+    };
+  }, [selectedEventId, seatsRetryNonce]);
+
+  const handleRetryConnection = (): void => {
+    setLoadError(null);
+    setIsWakingServer(true);
+    if (!selectedEventId) {
+      setEventsRetryNonce((n) => n + 1);
+    } else {
+      setSeatsRetryNonce((n) => n + 1);
+    }
+  };
 
   // Real-time SSE handler: patch individual seat row immediately across all tabs
   const handleSseSeatUpdated = useCallback(
@@ -497,10 +597,32 @@ export default function App() {
 
       {/* Main Content */}
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
-        {loadError && (
-          <div className="mb-5 rounded-md border border-[#ee0000]/50 bg-[#1a0505] px-4 py-3 font-mono text-xs text-[#ff4d4d]">
-            Backend connection error: {loadError}. Make sure your Express server is
-            running on port 5000.
+        {isWakingServer && (
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#f5a623]/40 bg-[#1a1204] px-4 py-3 font-mono text-xs text-[#f5a623]">
+            <div className="flex items-center gap-2.5">
+              <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[#f5a623]" />
+              <span>
+                Waking up cloud backend (Render free tier cold start typically
+                takes 30–50s)… retrying automatically.
+              </span>
+            </div>
+            <span className="shrink-0 text-[#f5a623]/80">{wakeSeconds}s</span>
+          </div>
+        )}
+
+        {!isWakingServer && loadError && (
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#ee0000]/50 bg-[#1a0505] px-4 py-3 font-mono text-xs text-[#ff4d4d]">
+            <span>
+              Unable to reach the SeatLock backend ({loadError}). The cloud
+              server may still be starting up.
+            </span>
+            <button
+              type="button"
+              onClick={handleRetryConnection}
+              className="shrink-0 cursor-pointer rounded border border-[#ff4d4d]/40 bg-[#2a0a0a] px-2.5 py-1 text-[11px] font-medium text-[#ff8080] transition-colors hover:bg-[#3a0f0f]"
+            >
+              Retry
+            </button>
           </div>
         )}
 
